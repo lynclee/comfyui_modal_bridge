@@ -389,14 +389,14 @@ def _download_cnr_py_hashes(cnr_id: str, version: str) -> dict:
         if rest <= 0:
             raise TimeoutError(f"下载 Registry 原包超过 {_CNR_FETCH_DEADLINE_S:.0f}s")
         return min(cap, rest)
-    with urllib.request.urlopen(cnr_url(cnr_id, version), timeout=left(20)) as r:
+    with urllib.request.urlopen(cnr_url(cnr_id, version), timeout=left(20)) as r:  # 固定的 https 地址  # nosec B310
         meta = json.loads(r.read(1 << 20).decode("utf-8"))
     url = str(meta.get("downloadUrl") or "") if isinstance(meta, dict) else ""
     if not url.lower().startswith("https://"):
         raise ValueError(f"Registry 没给 https 下载地址: {url[:120]!r}")
     out = {}
     with tempfile.TemporaryFile() as tmp:
-        with urllib.request.urlopen(url, timeout=left(30)) as r:
+        with urllib.request.urlopen(url, timeout=left(30)) as r:  # 上面已限定 https  # nosec B310
             total = 0
             # read1:有多少收多少(至多一次 recv)。read(1 MiB) 会一直攒到 1 MiB,慢速链路上能越过总时限很久
             # (10 KB/s 时约 100s,第五轮复核实测);read1 让越过的时间不超过一次 socket 超时。

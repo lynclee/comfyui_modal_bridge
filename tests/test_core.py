@@ -17,6 +17,28 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 sys.path.insert(0, str(ROOT))
 
+
+def _stub_cloud_only_modules():
+    """_comfy_ws 顶层 import requests / websocket,这两个只有云端容器装,CI 不装。
+
+    放在文件开头统一补:以前只有 _comfy_ws() 里补空模块,直接 `import _comfy_ws` 的测试要靠别的
+    测试先跑过它,换个顺序或换条跑法就缺模块(2026-12-22 之前 CI 的 pytest 步就是这么红的)。
+    装了真模块就用真的。替身的 post 一被真的调用就报错,漏桩不会变成悄悄放行。"""
+    def _no_network(*a, **k):
+        raise AssertionError("测试漏桩:真的要发网络请求了")
+
+    for name, attrs in (("requests", {"post": _no_network, "HTTPError": type("HTTPError", (OSError,), {})}),
+                        ("websocket", {})):
+        try:
+            __import__(name)
+        except ImportError:
+            mod = types.ModuleType(name)
+            mod.__dict__.update(attrs)
+            sys.modules[name] = mod
+
+
+_stub_cloud_only_modules()
+
 import node_sync  # noqa: E402
 import modal_volume  # noqa: E402
 import model_deps  # noqa: E402
@@ -2962,11 +2984,8 @@ def test_local_model_folder_types_includes_standard():
 # _comfy_ws — 产物「发现」(discover_outputs / classify_asset_type,纯函数)
 # ============================================================================
 def _comfy_ws():
-    """CI 无 requests/websocket 依赖 → 注入空模块桩后 import(只测纯函数,不碰网络)。"""
+    """只测纯函数,不碰网络(缺的 requests / websocket 在文件开头补过替身)。"""
     sys.path.insert(0, str(ROOT / "modal_app"))
-    for name in ("requests", "websocket"):
-        if name not in sys.modules:
-            sys.modules[name] = types.ModuleType(name)
     import _comfy_ws
     return _comfy_ws
 
@@ -5259,6 +5278,7 @@ def test_partial_output_loss_is_a_failure():
 
 if __name__ == "__main__":
     import inspect
+    import io
     import tempfile
 
     class _MonkeyPatch:
@@ -5275,8 +5295,11 @@ if __name__ == "__main__":
 
         _MISSING = object()
 
-        def setattr(self, target, name, value):
-            self._undo.append((target, name, getattr(target, name, self._MISSING)))
+        def setattr(self, target, name, value, raising=True):
+            old = getattr(target, name, self._MISSING)
+            if raising and old is self._MISSING:       # 与 pytest 一致:打错属性名要响,不能静默加一个
+                raise AttributeError(name)
+            self._undo.append((target, name, old))
             setattr(target, name, value)
 
         def delattr(self, target, name, raising=True):
@@ -5299,28 +5322,41 @@ if __name__ == "__main__":
                     setattr(target, name, old)
             self._undo.clear()
 
+    class _CapSys(io.StringIO):
+        """pytest capsys 的最小替身:只有 readouterr().out。"""
+
+        def readouterr(self):
+            out = self.getvalue()
+            self.seek(0)
+            self.truncate()
+            return types.SimpleNamespace(out=out)
+
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
-    passed = failed = 0
+    passed = failed = skipped = 0
     for fn in fns:
         mp = _MonkeyPatch()
+        cap = _CapSys()
         try:
-            # 极简 fixture:按签名注入 tmp_path / monkeypatch(与 pytest 语义对齐)
-            params = inspect.signature(fn).parameters
-            kw = {"monkeypatch": mp} if "monkeypatch" in params else {}
-            if "tmp_path" in params:
-                with tempfile.TemporaryDirectory() as td:
-                    fn(Path(td), **kw)
-            else:
-                fn(**kw)
+            # 极简 fixture:按签名**按名字**注入 tmp_path / monkeypatch / capsys(与 pytest 语义对齐)
+            with tempfile.TemporaryDirectory() as td:
+                fixtures = {"tmp_path": Path(td), "monkeypatch": mp, "capsys": cap}
+                kw = {k: fixtures[k] for k in inspect.signature(fn).parameters if k in fixtures}
+                with contextlib.redirect_stdout(cap) if "capsys" in kw else contextlib.nullcontext():
+                    fn(**kw)
             print(f"  ✓ {fn.__name__}")
             passed += 1
         except AssertionError as e:
             print(f"  ✗ {fn.__name__}  — {e}")
             failed += 1
         except Exception as e:
-            print(f"  ✗ {fn.__name__}  — ERROR {type(e).__name__}: {e}")
-            failed += 1
+            if isinstance(e, ModuleNotFoundError) and e.name == "aiohttp":
+                # 只放过这一个:它是插件依赖,CI 在后面的 pytest 步才装,那一步会真跑这条
+                print(f"  - {fn.__name__}  — 跳过:没装 aiohttp")
+                skipped += 1
+            else:
+                print(f"  ✗ {fn.__name__}  — ERROR {type(e).__name__}: {e}")
+                failed += 1
         finally:
             mp.undo()
-    print(f"\n{passed} passed, {failed} failed")
+    print(f"\n{passed} passed, {failed} failed, {skipped} skipped")
     sys.exit(1 if failed else 0)
