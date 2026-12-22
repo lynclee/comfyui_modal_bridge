@@ -105,7 +105,9 @@ class Secret:
 """
 
 
-@pytest.mark.parametrize("flag", ["-P", "-I"])
+@pytest.mark.parametrize("flag", [
+    pytest.param("-P", marks=pytest.mark.skipif(sys.version_info < (3, 11), reason="-P 是 Python 3.11 才有的")),
+    "-I"])
 def test_secret_upsert_imports_under_isolated_python(tmp_path, monkeypatch, flag):
     """Windows 便携版的 python_embeded/._pth 让解释器进隔离模式:脚本目录不进 sys.path。
     以前的 `python node_sync.py secret-upsert` 在那里 import health_client 就炸,GUI 部署全卡在写 Secret。
