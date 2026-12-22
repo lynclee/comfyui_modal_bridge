@@ -17,7 +17,7 @@ ComfyUI 版本依次取 --comfyui-tag、config 的 comfyui_tag_pin、comfyui_tag
 紧急回退时的两个开关(平时别加):
     --force            生产有容器在跑、或查不到生产 app 时也部署。在跑的任务可能被中断
     --use-local-state  不和云端对账,直接用本机现有的三份文件。/health 或 Volume 读不到时用
-查 /health 会起一个容器,所以跑完 --check 要等一分钟左右再部署,不然会被当成有任务在跑。
+查 /health 会起一个容器,所以跑完 --check 要等约两分钟再部署,不然会被当成有任务在跑。
 部署生产前先通知下游会话;部署后跑一单金丝雀看 /status 的 bridge_version。
 """
 import argparse
@@ -102,7 +102,7 @@ def require_idle(app):
     if tasks is None:
         sys.exit(f"当前 Modal 账号下没有已部署的 {app},确认一下 token 和 workspace(紧急回退加 --force)")
     if tasks:
-        sys.exit(f"生产有 {tasks} 个容器在跑,等空闲再来。刚查过 /health 或跑过 --check 的话等一分钟;"
+        sys.exit(f"生产有 {tasks} 个容器在跑,等空闲再来。刚查过 /health 或跑过 --check 的话等约两分钟;"
                  f"生产坏了要紧急回退就加 --force")
 
 
