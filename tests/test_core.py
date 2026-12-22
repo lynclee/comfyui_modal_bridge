@@ -3863,7 +3863,7 @@ def _sage_patch_cmd() -> str:
 
 
 def test_modal_image_has_sage_patches():
-    """镜像必须带 SageAttention 的两个上游缺陷补丁,且校验是 fail-closed 的。
+    """镜像必须带 SageAttention 的三个上游缺陷补丁,且校验是 fail-closed 的。
 
     ① int32 行偏移溢出(**已致尾帧塌坏**):H3 的 fused QKV(seq-stride=21504)下
        行号 ≥ 2^31/21504 ≈ 99865 即 wrap 成负 → 尾几帧塌灰噪 / 偶发 illegal memory access。
@@ -3871,8 +3871,9 @@ def test_modal_image_has_sage_patches():
        TransposePadPermuteKernel 的 stride 与 thread_base_token 全是 uint32_t,
        回绕点 = 2^32/stride_seq = 199,729;还要 kv_len % 128 == 0(否则 core.py:976
        的 cat 把 V 物化成连续、stride 降到 128)。详见 modal_image.py 的长注释。
+    ③ batch × head 数 × 长度 × head_dim 超过 int32:H3 在 H100 上长度 > 299,520 时整个进程 SIGABRT。
 
-    两个上游都未修。这层删了不会有任何报错,只会在特定配置下静默出坏帧或崩掉,
+    三个上游都未修。这层删了不会有任何报错,只会在特定配置下静默出坏帧或崩掉,
     所以这里静态钉死它还在、且保留了全部校验闸。
     """
     import re
@@ -3900,7 +3901,10 @@ def test_modal_image_has_sage_patches():
     assert "v = v.contiguous()" in cmd, "缺少 V strided 补丁"
     assert "transpose_pad_permute_cuda" in cmd, "V 补丁锚点丢失"
     assert "grep -q 'v = v.contiguous()'" in cmd, "V 补丁缺少幂等判断"
-    # ③ 语法校验(目录级)
+    # ③ 超长序列分批算 head
+    assert "bridge patch: split heads" in cmd, "缺少超长序列的 head 分批补丁"
+    assert "off_(h|b) = tl" in cmd and "-ge 12" in cmd, "缺少 head / batch 偏移的 int64 补丁或它的够数断言"
+    # ④ 语法校验(目录级)
     assert "ast.parse" in cmd, "缺少补丁后语法校验"
     assert "glob.glob" in cmd, "语法校验必须覆盖整个目录,不能只查单个文件"
 
@@ -3926,7 +3930,9 @@ def _fake_sage_tree(tmp, *, with_per_block=True):
     per_thread = (
         "import triton.language as tl\n"
         "def kern():\n"
-        "    offs_n = off_blk * BLK + tl.arange(0, BLK // 8) * 8 + off_tld\n"
+        # 真源码这个文件里有 4 个 kernel,各自定义一次 off_h / off_b
+        + "    off_h = tl.program_id(1)\n    off_b = tl.program_id(2)\n" * 4
+        + "    offs_n = off_blk * BLK + tl.arange(0, BLK // 8) * 8 + off_tld\n"
         + "".join(
             f"    p{i} = P + offs_n[:, None] * stride_in + offs_k[None, :]\n"
             f"    q{i} = Q + offs_n[:, None] * stride_on + offs_k[None, :]\n"
@@ -3943,6 +3949,8 @@ def _fake_sage_tree(tmp, *, with_per_block=True):
         per_block = (
             "import triton.language as tl\n"
             "def kern():\n"
+            "    off_h = tl.program_id(1)\n"
+            "    off_b = tl.program_id(2)\n"
             "    offs_n = off_blk * BLK + tl.arange(0, BLK)\n"
             "    input_ptrs = Input + offs_n[:, None] * stride_in + offs_k[None, :]\n"
             "    output_ptrs = Output + offs_n[:, None] * stride_on + offs_k[None, :]\n"
@@ -3960,12 +3968,24 @@ def _fake_sage_tree(tmp, *, with_per_block=True):
         "    offs_n = tl.arange(0, BLOCK_N)\n"
         "    V_ptrs = V + offs_n[:, None] * stride_vn + offs_k[None, :]\n"
     )
-    open(os.path.join(trt, "attn_qk_int8_per_block.py"), "w").write(attn)
+    # 真源码有 4 个 attention 文件,各自带 2 处上游的 int64(共 8 处)。假树必须照实造满:
+    # 只造 1 个时,「数全目录的 to(tl.int64)」这种松闸看上去是对的,放到真树上 12 + 8 = 20
+    # 照样 ≥ 16,漏打 quant_per_block* 会被放行。
+    for name in ("attn_qk_int8_per_block.py", "attn_qk_int8_per_block_causal.py",
+                 "attn_qk_int8_block_varlen.py", "attn_qk_int8_per_block_causal_varlen.py"):
+        open(os.path.join(trt, name), "w").write(attn)
 
     open(os.path.join(pkg, "quant.py"), "w").write(
         "def per_channel_fp8(v):\n"
         "    _fused.transpose_pad_permute_cuda(v, v_transposed_permutted, _tensor_layout)\n"
         "    return v\n"
+    )
+    # ③ 入口函数:签名与锚点行取自 d1a57a5 的 core.py
+    open(os.path.join(pkg, "core.py"), "w").write(
+        "def sageattn(q, k, v, tensor_layout='HND', is_causal=False, sm_scale=None, return_lse=False, **kwargs):\n"
+        '    """doc"""\n'
+        "    arch = get_cuda_arch_versions()[q.device.index]\n"
+        "    return KERNEL(q, k, v, tensor_layout, is_causal, sm_scale, return_lse, kwargs)\n"
     )
     return pkg
 
@@ -4024,9 +4044,17 @@ def test_sage_patch_actually_runs_and_hits_exactly_the_right_lines():
     for name, want in (("quant_per_thread.py", 12), ("quant_per_block.py", 2),
                        ("quant_per_block_varlen.py", 2)):
         src = read(name)
-        assert src.count("to(tl.int64)") == want, f"{name} 期望 {want} 处 int64,实际 {src.count('to(tl.int64)')}"
+        got = src.count(".to(tl.int64)[:, None] * stride_")
+        assert got == want, f"{name} 期望 {want} 处行偏移 int64,实际 {got}"
         assert "offs_n[:, None] * stride_in" not in src, f"{name} 仍有脆弱写法"
         assert "offs_n[:, None] * stride_on" not in src, f"{name} 仍有脆弱写法"
+
+    # head / batch 偏移:每个定义都转,不留 32 位的
+    for name, want in (("quant_per_thread.py", 4), ("quant_per_block.py", 1), ("quant_per_block_varlen.py", 1)):
+        src = read(name)
+        for var, dim in (("off_h", 1), ("off_b", 2)):
+            assert src.count(f"{var} = tl.program_id({dim}).to(tl.int64)\n") == want, f"{name} 的 {var} 没转全:\n{src}"
+            assert f"{var} = tl.program_id({dim})\n" not in src, f"{name} 的 {var} 还有 32 位定义"
 
     # 范围不更宽:attention kernel 的 stride_vn 一个字节都不许动
     attn = read("attn_qk_int8_per_block.py")
@@ -4043,8 +4071,11 @@ def test_sage_patch_actually_runs_and_hits_exactly_the_right_lines():
     # 幂等:再跑一次不重复改、也不报错
     rc2, out2 = _run_sage_patch(cmd, tmp)
     assert rc2 == 0, f"幂等路径失败: {out2}"
+    assert ".to(tl.int64).to(tl.int64)" not in read("quant_per_thread.py"), "第二次跑重复转换了"
     q2 = open(os.path.join(pkg, "quant.py"), encoding="utf-8").read()
     assert q2.count("v = v.contiguous()") == 1, "第二次跑重复插入了"
+    core = open(os.path.join(pkg, "core.py"), encoding="utf-8").read()
+    assert core.count("bridge patch: split heads") == 1, "head 分批被重复插入"
 
 
 def test_sage_patch_fails_closed_when_a_file_is_missing():
@@ -4061,11 +4092,132 @@ def test_sage_patch_fails_closed_when_a_file_is_missing():
 
     cmd = _sage_patch_cmd()
     tmp = tempfile.mkdtemp(prefix="mb-sage-short-")
-    _fake_sage_tree(tmp, with_per_block=False)   # 只有 quant_per_thread(6 处)
+    _fake_sage_tree(tmp, with_per_block=False)   # 只有 quant_per_thread(12 处)
 
     rc, out = _run_sage_patch(cmd, tmp)
     assert rc != 0, f"少了 quant_per_block* 却通过了闸 —— 漏打会被静默放行: {out}"
     assert "sage patches OK" not in out, out
+
+
+def test_sage_patch_splits_heads_only_when_int32_would_overflow():
+    """真跑补丁后**真调**改过的 sageattn(假张量,不需要 torch / GPU),锁住分批的行为。
+
+    假 kernel 按真 kernel 的补齐规则算 32 位要装的量:长度补到 128 的倍数,head_dim 补到 64 / 128。
+    每次真正调 kernel 都必须压在 2^31 以内,head 不重不漏、顺序不变;普通长度仍是一次调用;
+    分不了的必须抛 RuntimeError(ComfyUI 会接住并改用 pytorch attention),而不是照样进 kernel。
+    """
+    import importlib.util
+    import os
+    import tempfile
+    from types import SimpleNamespace
+
+    import pytest
+
+    tmp = tempfile.mkdtemp(prefix="mb-sage-split-")
+    pkg = _fake_sage_tree(tmp)
+    rc, out = _run_sage_patch(_sage_patch_cmd(), tmp)
+    assert rc == 0, out
+
+    class T:
+        device = SimpleNamespace(index=0)
+
+        def __init__(self, shape, head_dim_index, heads):
+            assert shape[head_dim_index] == len(heads)
+            self.shape, self.hi, self.heads = shape, head_dim_index, heads
+
+        def size(self, d):
+            return self.shape[d]
+
+        def narrow(self, dim, start, n):
+            assert dim == self.hi, "切错了维:只该沿 head 切"
+            shape = list(self.shape)
+            assert n > 0 and start + n <= shape[dim]
+            shape[dim] = n
+            return T(tuple(shape), self.hi, self.heads[start:start + n])
+
+    def cat(ts, dim):
+        assert dim == ts[0].hi, "拼错了维:只该沿 head 拼"
+        heads = [h for t in ts for h in t.heads]
+        shape = list(ts[0].shape)
+        shape[dim] = len(heads)
+        return T(tuple(shape), dim, heads)
+
+    calls = []
+
+    def kernel(q, k, v, layout, causal, scale, lse, kwargs):
+        seq = 2 if layout == "HND" else 1
+        length = -(-max(q.size(seq), k.size(seq)) // 128) * 128
+        dim = 64 if q.size(3) <= 64 else 128
+        calls.append((len(q.heads), q.size(0) * len(q.heads) * length * dim))
+        assert k.shape == v.shape and k.heads == v.heads and (causal, scale, kwargs) == (False, 0.5, {"smooth_k": False})
+        return q
+
+    spec = importlib.util.spec_from_file_location("mb_fake_sage_core", os.path.join(pkg, "core.py"))
+    core = importlib.util.module_from_spec(spec)
+    core.torch, core.get_cuda_arch_versions, core.KERNEL = SimpleNamespace(cat=cat), lambda: ["sm90"], kernel
+    spec.loader.exec_module(core)
+
+    def run(lq, layout="HND", batch=1, heads=56, lk=None, dim=128, kv_heads=None, **kw):
+        calls.clear()
+
+        def make(length, n):
+            shape = (batch, n, length, dim) if layout == "HND" else (batch, length, n, dim)
+            return T(shape, 1 if layout == "HND" else 2, list(range(n)))
+
+        q, kv = make(lq, heads), make(lk or lq, kv_heads or heads)
+        got = core.sageattn(q, kv, kv, tensor_layout=layout, sm_scale=0.5, smooth_k=False, **kw)
+        assert got.shape == q.shape and got.heads == q.heads, "输出形状变了,或 head 丢了、重了、乱序了"
+        assert max(size for _, size in calls) < 2 ** 31, calls
+        return [n for n, _ in calls]
+
+    for layout in ("HND", "NHD"):
+        assert run(90_720, layout) == [56], "普通长度不该分批"
+        assert run(299_520, layout) == [56], "阈值以内最长的 128 倍数,不该分批"
+        # 299,521 本身没超,补到 299,648 就超了:不按 128 取整会漏
+        assert run(299_521, layout) == [55, 1]
+        assert run(368_640, layout) == [45, 11]
+        # head_dim 96 会先补到 128;按 96 算会以为还装得下
+        assert run(320_000, layout, dim=96) == [52, 4]
+        assert run(320_000, layout, dim=48) == [56], "48 补到 64,仍在范围内"
+        # Q / K 长度不同时看长的那个;batch 也占这 32 位
+        assert len(run(1_000, layout, lk=368_640)) == 2 and len(run(368_640, layout, lk=1_000)) == 2
+        assert run(160_000, layout, batch=3) == [34, 22]
+
+    # 没超就原样放行;超了又分不了 → 抛异常,一次 kernel 都不许进
+    assert run(90_720, return_lse=True) == [56] and run(90_720, kv_heads=8) == [56]
+    for kw in ({"lq": 368_640, "return_lse": True}, {"lq": 299_648, "kv_heads": 8},
+               {"lq": 65_536, "batch": 257, "heads": 1}):
+        with pytest.raises(RuntimeError, match="int32"):
+            run(**kw)
+        assert not calls, f"分不了却进了 kernel: {kw}"
+
+
+def test_sage_patch_fails_closed_when_head_offset_is_spelled_differently():
+    """上游换了 off_h 的写法(sed 认不出)时必须让构建失败,不能当成「没有残留」放行。"""
+    import os
+    import tempfile
+
+    tmp = tempfile.mkdtemp(prefix="mb-sage-headoff-")
+    pkg = _fake_sage_tree(tmp)
+    p = os.path.join(pkg, "triton", "quant_per_thread.py")
+    src = open(p, encoding="utf-8").read()
+    open(p, "w", encoding="utf-8").write(src.replace("off_h = tl.program_id(1)", "off_h = tl.program_id(axis=1)"))
+    rc, out = _run_sage_patch(_sage_patch_cmd(), tmp)
+    assert rc != 0 and "sage patches OK" not in out, out
+
+
+def test_sage_patch_fails_closed_when_entry_point_changes():
+    """sageattn 的锚点行变了时必须让构建失败,不能悄悄少一个补丁。"""
+    import os
+    import tempfile
+
+    tmp = tempfile.mkdtemp(prefix="mb-sage-entry-")
+    pkg = _fake_sage_tree(tmp)
+    p = os.path.join(pkg, "core.py")
+    src = open(p, encoding="utf-8").read()
+    open(p, "w", encoding="utf-8").write(src.replace("[q.device.index]", "[0]"))
+    rc, out = _run_sage_patch(_sage_patch_cmd(), tmp)
+    assert rc != 0 and "sage patches OK" not in out, out
 
 
 def test_no_api_key_in_query_string():

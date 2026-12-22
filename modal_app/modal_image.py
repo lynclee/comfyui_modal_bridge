@@ -342,7 +342,7 @@ cuda_image = (
     # -c:同上面节点依赖那层,不许私有节点的依赖换掉镜像里的 torch(约束文件在那层生成)。
     # 用 extra_options 而不是 env=:env 会被 SDK 包成一个临时 Secret,可能让这一层的缓存每次都失效。
     .pip_install(*LOCAL_NODE_REQS, extra_options=f"-c {_TORCH_CONSTRAINTS}")
-    # SageAttention 两个上游缺陷的 build 期补丁(2026-08-28)—— 上游 main 至今都未修。
+    # SageAttention 三个上游缺陷的 build 期补丁(①② 2026-08-28,③ 2026-12-21)。
     #
     # ① int32 指针溢出(**已致 H3 尾几帧塌坏**):triton/quant_per_thread.py 的量化 kernel
     #    用 int32 算行偏移 offs_n * stride_in。H3 的 fused QKV 布局下 Q 的 seq-stride=21504,
@@ -379,7 +379,8 @@ cuda_image = (
     #    回绕点 = 2^32 / stride_seq。H3 的 fused QKV 布局下 V 的 seq-stride = 21504,
     #    即 **199,729**(实算:199728×21504 < 2^32 < 199729×21504)。
     #    触发要**同时**满足两条:
-    #      · kv_len % 128 == 0 —— 否则 core.py:976 会 torch.cat 补 pad,而 cat 的副作用
+    #      · kv_len % 128 == 0(只限 sm90;sm89 不走这次 cat,超过阈值的每一单都会中)——
+    #        否则 core.py:976 会 torch.cat 补 pad,而 cat 的副作用
     #        正是把 V 物化成连续,seq-stride 从 21504 降到 128、回绕点涨到 3355 万,永远安全;
     #      · kv_len > 199,729。
     #    H3 实测 L=90720 / 100691,离阈值差一倍以上,**当前打不着**。
@@ -402,30 +403,68 @@ cuda_image = (
     #    没有"H3 安全所以都安全"这一步。修在 quant.py 一处即同时覆盖
     #    sm89(core.py:809)和 sm90(core.py:983)两个调用点。
     #
+    # ③ batch × head 数 × 长度 × head_dim 超过 int32(超长序列才碰得到):sage 里不止一处用 32 位装它。
+    #      · sm90(H100 / H200):qk_int_sv_f8_cuda_sm90.cu 的 `int stride_bz_* = *.stride(0)`。H3 有
+    #        56 个 head、head_dim 128,自注意力**长度 > 299,520** 就变负(core.py 先把 V 补到 128 的
+    #        倍数,V 最先越界;Q / K 自己是 > 299,593)→ create_tensor_map_4D 的 assert 失败 →
+    #        SIGABRT,**整个 ComfyUI 进程退出**,不是 Python 异常,attention_sage 的 try/except
+    #        接不住。2026-12-21 在 Modal H100 上实测 299,520 正常、299,648 进程死亡;
+    #      · sm89(L40S):Triton 量化 kernel 的 `off_h * stride_oh`,> 305,040 报 illegal memory
+    #        access(同机 comfyagent 会话在 L20 上实测)。
+    #    两个改动配套:
+    #      a) 入口 sageattn() 把 head 分批,每批压在 int32 以内再拼回来(head 之间互相独立)。第一处在
+    #         .so 里,改 Python 变量类型救不了。长度按 128 取整、head_dim 按 64 取整,因为 core.py
+    #         进 kernel 前会这样补齐。分不了的(一个 head 就超、GQA、return_lse)抛 RuntimeError,
+    #         ComfyUI 会接住并改用 pytorch attention:慢,但进程不会死;
+    #      b) 量化 kernel 的 off_h / off_b 在定义处转 int64,与上游 attn_qk_int8_*.py 的写法一致。
+    #         narrow 不改原张量的 stride,batch ≥ 3 时 off_b * stride_iz 仍可能溢出,a) 管不到这处。
+    #         12 处 = quant_per_thread 8 + quant_per_block 2 + quant_per_block_varlen 2。
+    #    普通 720p × 15s 离阈值还远,仍是一次调用。
+    #
     # 为什么改 .py 就够:Triton kernel 是运行时 JIT 的 Python 源码、CUDA 扩展的调用方也是
-    # Python,两个补丁都不进 .so —— 不必重编译 wheel,也不必重发 Release。
+    # Python,三个补丁都不进 .so —— 不必重编译 wheel,也不必重发 Release。
     # 为什么放在这里而不是紧跟 .pip_install(sageattention):放这儿只重建尾部轻层,
     # 紧跟装包会击穿 ComfyUI requirements / custom_nodes clone 那几层重的(实测部署 42s)。
-    # 两个补丁都幂等,四道 fail-closed 闸(脆弱写法清零 / int64 够数 / contiguous 恰好一处 /
-    # 两文件仍是合法 Python),任一不满足即 build 失败 —— 杜绝"镜像跑起来了但补丁没打上"。
+    # 三个补丁都幂等,fail-closed 闸(脆弱写法清零 / int64 转换够数 / contiguous 与 head 分批
+    # 各恰好一处 / 改过的文件仍是合法 Python),任一不满足即 build 失败 —— 杜绝"镜像跑起来了但补丁没打上"。
     # 定论与真机复现来自同机 comfyagent 会话(RunPod,2026-08-20);① 与其
     # scripts/patch_sage_int64.py 输出逐字节一致。
     .run_commands(
         r"""T=$(python -c "import sageattention,os;print(os.path.join(os.path.dirname(sageattention.__file__),'triton'))") && """
         r"""Q=$(python -c "import sageattention,os;print(os.path.join(os.path.dirname(sageattention.__file__),'quant.py'))") && """
+        r"""C=$(python -c "import sageattention,os;print(os.path.join(os.path.dirname(sageattention.__file__),'core.py'))") && """
         # ① int32 → int64。**整个 triton/ 目录一起打**,不只 quant_per_thread.py ——
         #    同一条正则在 quant_per_block.py(2 处)与 quant_per_block_varlen.py(2 处)
         #    也逐字命中,而它们一处 int64 都没有(详见下方注释)。
         r"""sed -i -E 's/offs_n([0-9]?)\[:, None\] \* stride_(in|on)/offs_n\1.to(tl.int64)[:, None] * stride_\2/g' "$T"/*.py && """
         r"""test "$(grep -hoE 'offs_n[0-9]*\[:, None\] \* stride_(in|on)' "$T"/*.py | wc -l)" = 0 && """
-        r"""test "$(grep -ho 'to(tl.int64)' "$T"/*.py | wc -l)" -ge 16 && """
+        #    ⚠ 数的是「行偏移转换」本身,不能数全目录的 to(tl.int64):上游 attention 文件自带 8 处,
+        #    漏打 quant_per_block* 时 12 + 8 = 20 照样 ≥ 16(2026-12-21 之前的闸就是这么松的)。
+        r"""test "$(grep -hoE 'offs_n[0-9]*\.to\(tl\.int64\)\[:, None\] \* stride_(in|on)' "$T"/*.py | wc -l)" -ge 16 && """
         # ② V 强制 contiguous(幂等：已打过就跳过 sed)
         r"""if ! grep -q 'v = v.contiguous()' "$Q"; then """
         r"""sed -i 's|^    _fused\.transpose_pad_permute_cuda(v, |    v = v.contiguous()  # bridge patch\n    _fused.transpose_pad_permute_cuda(v, |' "$Q"; fi && """
         r"""test "$(grep -c 'v = v.contiguous()' "$Q")" = 1 && """
-        # ③ 两个文件都必须仍是合法 Python
-        r"""python -c "import ast,glob,sys;[ast.parse(open(f).read()) for f in glob.glob(sys.argv[1]+'/*.py')+[sys.argv[2]]]" "$T" "$Q" && """
-        r"""echo '[bridge] sage patches OK (int64 + v-contiguous)'"""
+        # ③b head / batch 偏移 int32 → int64(attention 文件上游已转,行尾锚 $ 不会命中它们)
+        r"""sed -i -E 's/^( *off_(h|b) = tl\.program_id\([12]\))$/\1.to(tl.int64)/' "$T"/quant_per_*.py && """
+        r"""test "$(grep -hE 'off_(h|b) = tl\.program_id\([12]\)$' "$T"/quant_per_*.py | wc -l)" = 0 && """
+        r"""test "$(grep -hoE 'off_(h|b) = tl\.program_id\([12]\)\.to\(tl\.int64\)' "$T"/quant_per_*.py | wc -l)" -ge 12 && """
+        # ③a 超长序列把 head 分批(幂等:已打过就跳过 sed)。_h / _s 是 head / 序列所在的维
+        r"""if ! grep -q 'bridge patch: split heads' "$C"; then """
+        r"""sed -i 's#^    arch = get_cuda_arch_versions()\[q\.device\.index\]$#"""
+        r"""    _h, _s = (1, 2) if tensor_layout == "HND" else (2, 1)  \# bridge patch: split heads\n"""
+        r"""    _n = (2**31 - 1) // max(1, q.size(0) * (-(-max(q.size(_s), k.size(_s)) // 128) * 128) * (-(-q.size(-1) // 64) * 64))\n"""
+        r"""    if q.size(_h) > _n:\n"""
+        r"""        if _n < 1 or q.size(_h) != k.size(_h) or return_lse:\n"""
+        r"""            raise RuntimeError("bridge: attention size exceeds int32 in sage kernels and cannot be split by heads")\n"""
+        r"""        return torch.cat([sageattn(*(t.narrow(_h, i, min(_n, q.size(_h) - i)) for t in (q, k, v)), """
+        r"""tensor_layout=tensor_layout, is_causal=is_causal, sm_scale=sm_scale, **kwargs) """
+        r"""for i in range(0, q.size(_h), _n)], dim=_h)\n"""
+        r"""&#' "$C"; fi && """
+        r"""test "$(grep -c 'bridge patch: split heads' "$C")" = 1 && """
+        # ④ 改过的文件都必须仍是合法 Python
+        r"""python -c "import ast,glob,sys;[ast.parse(open(f).read()) for f in glob.glob(sys.argv[1]+'/*.py')+sys.argv[2:]]" "$T" "$Q" "$C" && """
+        r"""echo '[bridge] sage patches OK (row/head/batch int64 + v-contiguous + split-heads)'"""
     )
     # 单独一层而不是并进上面那条:失败策略相反(那条 fail-closed、这条 skip-if-absent),
     # 混在一起读的人容易把两者的语义搞混。层本身很轻,不值得为省一层牺牲可读性。
