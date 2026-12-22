@@ -181,12 +181,13 @@ def test_node_mismatch_stops_unless_local_state_is_chosen(st, rec):
 
 
 @pytest.mark.parametrize("mod, name, exc", [
-    (node_sync, "reconcile_baked_with_cloud", node_sync.DeployBlocked),
-    (local_nodes, "volume_node_requirements", local_nodes.VolumeUnavailable),
+    # 异常类用名字、跑的时候再取:test_core 会 reload(node_sync),收集时拿到的是旧类
+    (node_sync, "reconcile_baked_with_cloud", "DeployBlocked"),
+    (local_nodes, "volume_node_requirements", "VolumeUnavailable"),
 ])
 def test_unreachable_cloud_stops_but_local_state_still_allows_rollback(st, monkeypatch, mod, name, exc):
     def boom(*a, **k):
-        raise exc("云端读不到")
+        raise getattr(mod, exc)("云端读不到")
     monkeypatch.setattr(mod, name, boom)
     with pytest.raises(SystemExit, match="云端读不到"):
         dr.main([st.old])
