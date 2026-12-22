@@ -25,22 +25,9 @@ if str(MA_DIR) not in sys.path:
 
 
 # ── 依赖桩 ──────────────────────────────────────────────────────────────────
-def _ensure_net_stubs():
-    """CI 没装 requests / websocket:放空模块桩(装了就用真的)。和 test_core._comfy_ws 同一个套路,
-    另外补上 _comfy_ws 的 except 子句会引用到的异常类,桩上没有的话异常路径会变成 AttributeError。"""
-    for name in ("requests", "websocket"):
-        if name not in sys.modules:
-            try:
-                importlib.import_module(name)
-            except ImportError:
-                sys.modules[name] = types.ModuleType(name)
-    ws = sys.modules["websocket"]
-    for exc in ("WebSocketTimeoutException", "WebSocketConnectionClosedException", "WebSocketException"):
-        if not hasattr(ws, exc):
-            setattr(ws, exc, type(exc, (Exception,), {}))
+import _net_stubs                 # noqa: E402
 
-
-_ensure_net_stubs()
+_net_stubs.install()
 import _comfy_ws as cw            # noqa: E402
 import _local_nodes_boot as lnb   # noqa: E402
 import aigc_delivery as ad        # noqa: E402

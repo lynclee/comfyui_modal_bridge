@@ -9,3 +9,5 @@ tests/
 .github/
 # 独立性能实验入口，不被插件或生产镜像导入；开发者从源码仓库运行。
 modal_app/snapshot_bench.py
+# 维护者用的部署 / 回退脚本,用户从 GUI 或 bridge_cli 部署,用不到
+scripts/

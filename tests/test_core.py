@@ -16,28 +16,11 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(HERE))
 
+import _net_stubs  # noqa: E402
 
-def _stub_cloud_only_modules():
-    """_comfy_ws 顶层 import requests / websocket,这两个只有云端容器装,CI 不装。
-
-    放在文件开头统一补:以前只有 _comfy_ws() 里补空模块,直接 `import _comfy_ws` 的测试要靠别的
-    测试先跑过它,换个顺序或换条跑法就缺模块(2026-12-22 之前 CI 的 pytest 步就是这么红的)。
-    装了真模块就用真的。替身的 post 一被真的调用就报错,漏桩不会变成悄悄放行。"""
-    def _no_network(*a, **k):
-        raise AssertionError("测试漏桩:真的要发网络请求了")
-
-    for name, attrs in (("requests", {"post": _no_network, "HTTPError": type("HTTPError", (OSError,), {})}),
-                        ("websocket", {})):
-        try:
-            __import__(name)
-        except ImportError:
-            mod = types.ModuleType(name)
-            mod.__dict__.update(attrs)
-            sys.modules[name] = mod
-
-
-_stub_cloud_only_modules()
+_net_stubs.install()
 
 import node_sync  # noqa: E402
 import modal_volume  # noqa: E402
@@ -2984,7 +2967,7 @@ def test_local_model_folder_types_includes_standard():
 # _comfy_ws — 产物「发现」(discover_outputs / classify_asset_type,纯函数)
 # ============================================================================
 def _comfy_ws():
-    """只测纯函数,不碰网络(缺的 requests / websocket 在文件开头补过替身)。"""
+    """只测纯函数,不碰网络(缺的 requests / websocket 由 _net_stubs 补替身)。"""
     sys.path.insert(0, str(ROOT / "modal_app"))
     import _comfy_ws
     return _comfy_ws
@@ -4191,14 +4174,15 @@ def test_sage_patch_splits_heads_only_when_int32_would_overflow():
         assert run(90_720, layout) == [56], "普通长度不该分批"
         assert run(299_520, layout) == [56], "阈值以内最长的 128 倍数,不该分批"
         # 299,521 本身没超,补到 299,648 就超了:不按 128 取整会漏
-        assert run(299_521, layout) == [55, 1]
-        assert run(368_640, layout) == [45, 11]
+        assert run(299_521, layout) == [28, 28], "要均分:55 + 1 白白多占显存"
+        assert run(368_640, layout) == [28, 28]
         # head_dim 96 会先补到 128;按 96 算会以为还装得下
-        assert run(320_000, layout, dim=96) == [52, 4]
+        assert run(320_000, layout, dim=96) == [28, 28]
         assert run(320_000, layout, dim=48) == [56], "48 补到 64,仍在范围内"
         # Q / K 长度不同时看长的那个;batch 也占这 32 位
         assert len(run(1_000, layout, lk=368_640)) == 2 and len(run(368_640, layout, lk=1_000)) == 2
-        assert run(160_000, layout, batch=3) == [34, 22]
+        assert run(160_000, layout, batch=3) == [28, 28]
+        assert run(1_000_000, layout) == [14, 14, 14, 14]
 
     # 没超就原样放行;超了又分不了 → 抛异常,一次 kernel 都不许进
     assert run(90_720, return_lse=True) == [56] and run(90_720, kv_heads=8) == [56]

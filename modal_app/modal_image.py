@@ -413,8 +413,9 @@ cuda_image = (
     #        access(同机 comfyagent 会话在 L20 上实测)。
     #    两个改动配套:
     #      a) 入口 sageattn() 把 head 分批,每批压在 int32 以内再拼回来(head 之间互相独立)。第一处在
-    #         .so 里,改 Python 变量类型救不了。长度按 128 取整、head_dim 按 64 取整,因为 core.py
-    #         进 kernel 前会这样补齐。分不了的(一个 head 就超、GQA、return_lse)抛 RuntimeError,
+    #         .so 里,改 Python 变量类型救不了。批数按上限算,每批大小均分
+    #         (56 → 28 + 28,不是 55 + 1),临时显存的峰值最低。长度按 128 取整、head_dim 按 64 取整,
+    #         因为 core.py 进 kernel 前会这样补齐。分不了的(一个 head 就超、GQA、return_lse)抛 RuntimeError,
     #         ComfyUI 会接住并改用 pytorch attention:慢,但进程不会死;
     #      b) 量化 kernel 的 off_h / off_b 在定义处转 int64,与上游 attn_qk_int8_*.py 的写法一致。
     #         narrow 不改原张量的 stride,batch ≥ 3 时 off_b * stride_iz 仍可能溢出,a) 管不到这处。
@@ -457,6 +458,7 @@ cuda_image = (
         r"""    if q.size(_h) > _n:\n"""
         r"""        if _n < 1 or q.size(_h) != k.size(_h) or return_lse:\n"""
         r"""            raise RuntimeError("bridge: attention size exceeds int32 in sage kernels and cannot be split by heads")\n"""
+        r"""        _n = -(-q.size(_h) // -(-q.size(_h) // _n))\n"""
         r"""        return torch.cat([sageattn(*(t.narrow(_h, i, min(_n, q.size(_h) - i)) for t in (q, k, v)), """
         r"""tensor_layout=tensor_layout, is_causal=is_causal, sm_scale=sm_scale, **kwargs) """
         r"""for i in range(0, q.size(_h), _n)], dim=_h)\n"""
