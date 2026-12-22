@@ -25,6 +25,7 @@ if str(MA_DIR) not in sys.path:
 
 
 # ── 依赖桩 ──────────────────────────────────────────────────────────────────
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _net_stubs                 # noqa: E402
 
 _net_stubs.install()

@@ -97,7 +97,7 @@ def require_idle(app):
     try:
         tasks = next((int(a.get("tasks") or 0) for a in modal_json("app", "list")
                       if a.get("description") == app and a.get("state") == "deployed"), None)
-    except (RuntimeError, subprocess.TimeoutExpired) as e:
+    except (RuntimeError, ValueError, TypeError, subprocess.TimeoutExpired) as e:
         sys.exit(f"{e}\n确认不了生产是否空闲(紧急回退加 --force)")
     if tasks is None:
         sys.exit(f"当前 Modal 账号下没有已部署的 {app},确认一下 token 和 workspace(紧急回退加 --force)")
@@ -119,7 +119,7 @@ def sync_state(cfg):
     except (node_sync.DeployBlocked, local_nodes.VolumeUnavailable) as e:
         sys.exit(f"中止:{type(e).__name__}: {e}{hint}")
     node_sync.write_local_node_reqs(reqs)
-    print(f"节点清单和云端一致(并回 {rec.added or '无'})", flush=True)
+    print(f"{node_sync.drift_message(rec)}节点清单和云端一致(并回 {rec.added or '无'})", flush=True)
     return reqs
 
 
@@ -147,14 +147,14 @@ def main(argv=None):
     app = prod if args.app is None else args.app
     if not re.fullmatch(r"[a-z0-9]+(-[a-z0-9]+)*", app):
         sys.exit(f"app 名不对:{app!r}")
-    pin = cfg.get("comfyui_tag_pin")
-    tag = args.comfyui_tag or pin or cfg.get("comfyui_tag")
+    pin = (cfg.get("comfyui_tag_pin") or "").strip()
+    tag = (args.comfyui_tag or "").strip() or pin or (cfg.get("comfyui_tag") or "").strip()
     if not tag:   # 空着的话 deploy_env 会落到一个很旧的默认版本
         sys.exit("不知道云端该装哪个 ComfyUI 版本,用 --comfyui-tag 指定")
     if pin and tag != pin:
         print(f"⚠ {tag} 和 config 的 comfyui_tag_pin={pin} 不同,要长期用记得改 pin")
     if git("status", "--porcelain", "--untracked-files=no"):
-        print("⚠ 工作区有没提交的改动,modal_app/ 里的不会被部署")
+        print("⚠ 工作区有没提交的改动:modal_app/ 里的不会被部署,根目录的 node_sync.py 等会影响本脚本自己")
     print(f"{sha[:7]} / {version} → {app}{'(生产)' if app == prod else ''}", flush=True)
 
     modal_volume.apply_token(cfg)   # 下面的 modal 子进程和 deploy 用同一个账号
@@ -184,7 +184,7 @@ def main(argv=None):
     try:   # 部署已经生效,这里查不到只是少打一行
         top = modal_json("app", "history", app)[0]
         print({k: top.get(k) for k in ("version", "time_deployed", "client", "tag")})
-    except (RuntimeError, ValueError, IndexError, subprocess.TimeoutExpired) as e:
+    except Exception as e:
         print(f"⚠ 查部署历史失败(不影响部署):{e}")
 
 

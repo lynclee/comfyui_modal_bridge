@@ -54,7 +54,7 @@ def st(monkeypatch, tmp_path):
     cfg_file = tmp_path / "config.json"
     cfg_file.write_text(json.dumps(CFG), encoding="utf-8")
 
-    s = types.SimpleNamespace(root=r, old=shas[0], unpushed=shas[2], cfg_file=cfg_file, calls=[], deployed=None,
+    s = types.SimpleNamespace(root=r, old=shas[0], unpushed=shas[2], cfg_file=cfg_file, calls=[], tokens={}, deployed=None,
                               apps=[{"description": "prod", "state": "deployed", "tasks": 0}],
                               rc=0, history='[{"version": "v2"}]', rec=node_sync.Reconciled([], []))
 
@@ -67,7 +67,7 @@ def st(monkeypatch, tmp_path):
             d = Path(kw["cwd"])
             s.deployed = types.SimpleNamespace(cmd=cmd, env=kw["env"], files={f.name: f.read_text(encoding="utf-8") for f in d.iterdir()})
             return types.SimpleNamespace(returncode=s.rc)
-        s.token = os.environ.get("MODAL_TOKEN_ID")
+        s.tokens[what] = os.environ.get("MODAL_TOKEN_ID")
         return types.SimpleNamespace(returncode=0, stdout=json.dumps(s.apps) if what == "list" else s.history, stderr="")
 
     def note(name, ret=None):
@@ -104,7 +104,7 @@ def test_production_rollback_ships_old_code_with_current_state(st):
     assert (env["MODAL_BRIDGE_APP_NAME"], env["MODAL_BRIDGE_SECRET"], env["MODAL_BRIDGE_VERSION"], env["MODAL_BRIDGE_COMFYUI_TAG"]) \
         == ("prod", "prod-secrets", "0.1", "v9")
     assert f"0.1-{st.old[:7]}" in st.deployed.cmd
-    assert st.token == "ak-cfg", "查 app 列表要用插件 config 里的账号,和部署时同一个"
+    assert st.tokens == {"list": "ak-cfg", "history": "ak-cfg"} and env["MODAL_TOKEN_ID"] == "ak-cfg", "每一步都要用插件 config 里的账号"
 
 
 def test_unpushed_or_unknown_commit_is_refused(st):
@@ -140,11 +140,11 @@ def test_comfyui_tag_prefers_cli_then_pin_and_never_falls_back_silently(st):
         st.cfg_file.write_text(json.dumps({**CFG, **cfg}), encoding="utf-8")
         dr.main([st.old, *argv])
         return st.deployed.env["MODAL_BRIDGE_COMFYUI_TAG"]
-    assert tag({"comfyui_tag_pin": "v7"}) == "v7"
+    assert tag({"comfyui_tag_pin": " v7 "}) == "v7"
     assert tag({"comfyui_tag_pin": "v7"}, "--comfyui-tag", "v8") == "v8"
     st.calls.clear()
     with pytest.raises(SystemExit, match="--comfyui-tag"):
-        tag({"comfyui_tag": ""})
+        tag({"comfyui_tag": " "})
     assert st.calls == []
 
 
@@ -172,6 +172,13 @@ def test_production_must_be_found_and_idle_unless_forced(st, apps, why):
     assert "deploy" in st.calls
 
 
+def test_unreadable_app_list_stops_with_the_way_out(st):
+    st.apps = [{"description": "prod", "state": "deployed", "tasks": "?"}]
+    with pytest.raises(SystemExit, match="--force"):
+        dr.main([st.old])
+    assert st.calls == ["list"]
+
+
 @pytest.mark.parametrize("rec", [node_sync.Reconciled([], [], unchecked="超时"), node_sync.Reconciled([], ["X: 版本不同"])])
 def test_node_mismatch_stops_unless_local_state_is_chosen(st, rec):
     st.rec = rec
@@ -197,9 +204,11 @@ def test_unreachable_cloud_stops_but_local_state_still_allows_rollback(st, monke
     assert st.calls == ["list", "deploy", ("record", "local"), "history"]
 
 
-def test_check_never_deploys(st):
+def test_check_prepares_everything_but_never_deploys(st, monkeypatch):
+    staged, real = [], dr.stage
+    monkeypatch.setattr(dr, "stage", lambda sha, td: staged.append(sha) or real(sha, td))
     dr.main([st.old, "--check"])
-    assert st.calls == ["list", "reconcile", "volume_reqs", "write_reqs"]
+    assert st.calls == ["list", "reconcile", "volume_reqs", "write_reqs"] and staged == [st.old]
 
 
 def test_test_app_borrows_production_secret_and_leaves_its_records_alone(st):
@@ -216,7 +225,7 @@ def test_failed_deploy_is_not_recorded(st):
     assert st.calls[-1] == "deploy"
 
 
-@pytest.mark.parametrize("history", ["[]", "not json"])
+@pytest.mark.parametrize("history", ["[]", "not json", "{}", "[1]"])
 def test_history_hiccup_after_a_successful_deploy_is_not_a_failure(st, history, capsys):
     st.history = history
     dr.main([st.old])
