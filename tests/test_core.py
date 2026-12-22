@@ -4111,8 +4111,6 @@ def test_sage_patch_splits_heads_only_when_int32_would_overflow():
     import tempfile
     from types import SimpleNamespace
 
-    import pytest
-
     tmp = tempfile.mkdtemp(prefix="mb-sage-split-")
     pkg = _fake_sage_tree(tmp)
     rc, out = _run_sage_patch(_sage_patch_cmd(), tmp)
@@ -4187,8 +4185,12 @@ def test_sage_patch_splits_heads_only_when_int32_would_overflow():
     assert run(90_720, return_lse=True) == [56] and run(90_720, kv_heads=8) == [56]
     for kw in ({"lq": 368_640, "return_lse": True}, {"lq": 299_648, "kv_heads": 8},
                {"lq": 65_536, "batch": 257, "heads": 1}):
-        with pytest.raises(RuntimeError, match="int32"):
+        try:                       # 不用 pytest.raises:CI 有一条不装 pytest 的自跑路径
             run(**kw)
+        except RuntimeError as e:
+            assert "int32" in str(e), e
+        else:
+            raise AssertionError(f"分不了却没有抛异常: {kw}")
         assert not calls, f"分不了却进了 kernel: {kw}"
 
 
