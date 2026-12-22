@@ -1,5 +1,10 @@
-"""scripts/deploy_ref.py:把指定提交部署到 Modal(回退也走它)。全部用替身,不碰真的云端。"""
+"""scripts/deploy_ref.py:把指定提交部署到 Modal(回退也走它)。
+
+git 用临时仓库真跑,modal 命令和云端查询全是替身,不碰真的云端。
+"""
 import importlib.util
+import json
+import os
 import subprocess
 import sys
 import types
@@ -19,15 +24,19 @@ _spec = importlib.util.spec_from_file_location("deploy_ref", ROOT / "scripts" / 
 dr = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(dr)
 
+REAL_RUN = subprocess.run
+CFG = {"modal_app_name": "prod", "modal_endpoint_base": "https://ws--prod", "comfyui_tag": "v9",
+       "modal_token_id": "ak-cfg", "modal_token_secret": "as-cfg"}
+
 
 def _git(repo, *args):
-    return subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", *args],
-                          check=True, capture_output=True, text=True).stdout.strip()
+    return REAL_RUN(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", *args],
+                    check=True, capture_output=True, text=True).stdout.strip()
 
 
 @pytest.fixture
-def repo(tmp_path):
-    """两个已推送的提交(0.1 / 0.2)加一个没推送的,工作区里放着当前的部署状态文件。"""
+def st(monkeypatch, tmp_path):
+    """两个已推送的提交(0.1 / 0.2)加一个没推送的(0.3);calls 按顺序记下碰了哪些云端操作。"""
     r = tmp_path / "plugin"
     (r / "modal_app").mkdir(parents=True)
     _git(r, "init", "-q", "-b", "main")
@@ -42,7 +51,42 @@ def repo(tmp_path):
             _git(r, "update-ref", "refs/remotes/origin/main", "HEAD")
     for f in dr.STATE_FILES:
         (r / "modal_app" / f).write_text(f"current {f}", encoding="utf-8")
-    return r, shas
+    cfg_file = tmp_path / "config.json"
+    cfg_file.write_text(json.dumps(CFG), encoding="utf-8")
+
+    s = types.SimpleNamespace(root=r, old=shas[0], unpushed=shas[2], cfg_file=cfg_file, calls=[], deployed=None,
+                              apps=[{"description": "prod", "state": "deployed", "tasks": 0}],
+                              rc=0, history='[{"version": "v2"}]', rec=node_sync.Reconciled([], []))
+
+    def run(cmd, **kw):
+        if cmd[0] != sys.executable:
+            return REAL_RUN(cmd, **kw)
+        what = cmd[3] if cmd[3] == "deploy" else cmd[4]
+        s.calls.append(what)
+        if what == "deploy":
+            d = Path(kw["cwd"])
+            s.deployed = types.SimpleNamespace(cmd=cmd, env=kw["env"], files={f.name: f.read_text(encoding="utf-8") for f in d.iterdir()})
+            return types.SimpleNamespace(returncode=s.rc)
+        s.token = os.environ.get("MODAL_TOKEN_ID")
+        return types.SimpleNamespace(returncode=0, stdout=json.dumps(s.apps) if what == "list" else s.history, stderr="")
+
+    def note(name, ret=None):
+        return lambda *a, **k: (s.calls.append(name), ret)[1]
+
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.setitem(sys.modules, "modal", types.SimpleNamespace(__version__=dr.MODAL_SDK))
+    monkeypatch.setenv("MODAL_TOKEN_ID", "ak-shell")
+    monkeypatch.setenv("MODAL_TOKEN_SECRET", "as-shell")
+    monkeypatch.setattr(dr, "ROOT", r)
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(config, "_config_path", lambda: cfg_file)
+    monkeypatch.setattr(node_sync, "reconcile_baked_with_cloud", lambda cfg: (s.calls.append("reconcile"), s.rec)[1])
+    monkeypatch.setattr(node_sync, "read_baked_nodes", lambda: [])
+    monkeypatch.setattr(node_sync, "read_local_node_reqs", lambda: ["local"])
+    monkeypatch.setattr(node_sync, "write_local_node_reqs", note("write_reqs"))
+    monkeypatch.setattr(local_nodes, "volume_node_requirements", note("volume_reqs", ["cloud"]))
+    monkeypatch.setattr(modal_volume, "record_deployed_reqs", lambda cfg, reqs: s.calls.append(("record", *reqs)))
+    return s
 
 
 def test_state_files_match_gitignore():
@@ -51,104 +95,136 @@ def test_state_files_match_gitignore():
     assert ignored == set(dr.STATE_FILES), "多了一种不进 git 的部署状态,回退脚本也要带上它"
 
 
-def test_old_code_goes_out_with_the_current_state_files(repo, tmp_path):
-    r, shas = repo
-    sha, version = dr.resolve(shas[0], root=r)
-    out = tmp_path / "out"
-    out.mkdir()
-    app_dir = dr.stage(sha, out, root=r)
-    assert version == "0.1"
-    assert (app_dir / "modal_app.py").read_text(encoding="utf-8") == "V = '0.1'\n"
-    assert all((app_dir / f).read_text(encoding="utf-8") == f"current {f}" for f in dr.STATE_FILES)
+def test_production_rollback_ships_old_code_with_current_state(st):
+    dr.main([st.old])
+    # 空闲检查必须排在 reconcile(会查 /health、自己起一个容器)之前
+    assert st.calls == ["list", "reconcile", "volume_reqs", "write_reqs", "deploy", ("record", "cloud"), "history"]
+    assert st.deployed.files == {"modal_app.py": "V = '0.1'\n", **{f: f"current {f}" for f in dr.STATE_FILES}}
+    env = st.deployed.env
+    assert (env["MODAL_BRIDGE_APP_NAME"], env["MODAL_BRIDGE_SECRET"], env["MODAL_BRIDGE_VERSION"], env["MODAL_BRIDGE_COMFYUI_TAG"]) \
+        == ("prod", "prod-secrets", "0.1", "v9")
+    assert f"0.1-{st.old[:7]}" in st.deployed.cmd
+    assert st.token == "ak-cfg", "查 app 列表要用插件 config 里的账号,和部署时同一个"
 
 
-def test_unpushed_or_unknown_commit_is_refused(repo):
-    r, shas = repo
-    with pytest.raises(SystemExit, match="还没推送"):
-        dr.resolve(shas[2], root=r)
-    with pytest.raises(SystemExit, match="失败"):
-        dr.resolve("nope", root=r)
+def test_unpushed_or_unknown_commit_is_refused(st):
+    for ref, why in ((st.unpushed, "还没推送"), ("nope", "失败")):
+        with pytest.raises(SystemExit, match=why):
+            dr.main([ref])
+    assert st.calls == []
 
 
 @pytest.mark.parametrize("gone", dr.STATE_FILES)
-def test_missing_state_file_stops_instead_of_shipping_a_default(repo, tmp_path, gone):
-    r, shas = repo
-    (r / "modal_app" / gone).unlink()
+def test_missing_state_file_stops_before_touching_anything(st, gone):
+    (st.root / "modal_app" / gone).unlink()
     with pytest.raises(SystemExit, match=gone):
-        dr.stage(shas[0], tmp_path, root=r)
+        dr.main([st.old, "--force", "--use-local-state"])
+    assert st.calls == [] and not (st.root / "modal_app" / gone).exists()
 
 
-@pytest.fixture
-def cloud(monkeypatch, tmp_path):
-    """记录 main() 按什么顺序碰了云端。tasks = 生产在跑的容器数,rc = modal deploy 的退出码。"""
-    st = types.SimpleNamespace(calls=[], tasks=0, rc=0, env=None, cmd=None)
-    monkeypatch.setitem(sys.modules, "modal", types.SimpleNamespace(__version__=dr.MODAL_SDK))
-    monkeypatch.setattr(dr, "resolve", lambda ref: ("a" * 40, "0.1"))
-    monkeypatch.setattr(dr, "stage", lambda sha, td: tmp_path)
-    monkeypatch.setattr(config, "load_config", lambda: {"modal_app_name": "prod", "comfyui_tag": "v9"})
-
-    def note(name, ret=None):
-        return lambda *a, **k: (st.calls.append(name), ret)[1]
-
-    def fake_json(*args):
-        st.calls.append(args[1])
-        return [{"description": "prod", "state": "deployed", "tasks": st.tasks}] if args[1] == "list" else [{"version": "v2"}]
-
-    def fake_run(cmd, **kw):
-        st.calls.append("deploy")
-        st.cmd, st.env = cmd, kw["env"]
-        return types.SimpleNamespace(returncode=st.rc, stdout="", stderr="boom")
-
-    monkeypatch.setattr(dr, "modal_json", fake_json)
-    monkeypatch.setattr(dr, "subprocess", types.SimpleNamespace(run=fake_run))
-    monkeypatch.setattr(node_sync, "ensure_baked_file", note("ensure"))
-    monkeypatch.setattr(node_sync, "reconcile_baked_with_cloud", note("reconcile", node_sync.Reconciled([], [])))
-    monkeypatch.setattr(node_sync, "read_local_node_reqs", lambda: [])
-    monkeypatch.setattr(node_sync, "write_local_node_reqs", note("write_reqs"))
-    monkeypatch.setattr(local_nodes, "volume_node_requirements", note("volume_reqs", ["x"]))
-    monkeypatch.setattr(modal_volume, "record_deployed_reqs", note("record"))
-    return st
+def test_missing_or_never_deployed_config_is_refused_and_not_created(st):
+    st.cfg_file.write_text(json.dumps({**CFG, "modal_endpoint_base": config.DEFAULT_CONFIG["modal_endpoint_base"]}), encoding="utf-8")
+    with pytest.raises(SystemExit, match="还没部署过"):
+        dr.main([st.old])
+    st.cfg_file.write_text("{oops", encoding="utf-8")
+    with pytest.raises(SystemExit, match="解析失败"):
+        dr.main([st.old])
+    st.cfg_file.unlink()
+    with pytest.raises(SystemExit, match="没有插件 config"):
+        dr.main([st.old])
+    assert st.calls == [] and not st.cfg_file.exists()
 
 
-def test_production_deploy_checks_idle_before_touching_health(cloud):
-    dr.main(["old"])
-    assert cloud.calls == ["list", "ensure", "reconcile", "volume_reqs", "write_reqs", "deploy", "record", "history"]
-    assert (cloud.env["MODAL_BRIDGE_APP_NAME"], cloud.env["MODAL_BRIDGE_VERSION"], cloud.env["MODAL_BRIDGE_COMFYUI_TAG"]) == ("prod", "0.1", "v9")
-    assert "0.1-aaaaaaa" in cloud.cmd
+def test_comfyui_tag_prefers_cli_then_pin_and_never_falls_back_silently(st):
+    def tag(cfg, *argv):
+        st.cfg_file.write_text(json.dumps({**CFG, **cfg}), encoding="utf-8")
+        dr.main([st.old, *argv])
+        return st.deployed.env["MODAL_BRIDGE_COMFYUI_TAG"]
+    assert tag({"comfyui_tag_pin": "v7"}) == "v7"
+    assert tag({"comfyui_tag_pin": "v7"}, "--comfyui-tag", "v8") == "v8"
+    st.calls.clear()
+    with pytest.raises(SystemExit, match="--comfyui-tag"):
+        tag({"comfyui_tag": ""})
+    assert st.calls == []
 
 
-def test_busy_production_blocks_unless_forced(cloud):
-    cloud.tasks = 1
-    with pytest.raises(SystemExit, match="--force"):
-        dr.main(["old"])
-    assert cloud.calls == ["list"]
-    dr.main(["old", "--force"])
-    assert "deploy" in cloud.calls
+def test_wrong_sdk_or_app_name_is_refused(st, monkeypatch):
+    for name in ("", "Prod", "a b"):
+        with pytest.raises(SystemExit, match="app 名不对"):
+            dr.main([st.old, "--app", name])
+    monkeypatch.setitem(sys.modules, "modal", types.SimpleNamespace(__version__="0"))
+    with pytest.raises(SystemExit, match="Modal SDK"):
+        dr.main([st.old])
+    assert st.calls == []
 
 
-def test_check_never_deploys(cloud):
-    dr.main(["old", "--check"])
-    assert "deploy" not in cloud.calls and "record" not in cloud.calls
+@pytest.mark.parametrize("apps, why", [
+    ([{"description": "prod", "state": "deployed", "tasks": 1}], "1 个容器在跑"),
+    ([{"description": "prod", "state": "stopped", "tasks": 0}], "没有已部署的 prod"),
+    ([], "没有已部署的 prod"),
+])
+def test_production_must_be_found_and_idle_unless_forced(st, apps, why):
+    st.apps = apps
+    with pytest.raises(SystemExit, match=why):
+        dr.main([st.old])
+    assert st.calls == ["list"]
+    dr.main([st.old, "--force"])
+    assert "deploy" in st.calls
 
 
-def test_test_app_borrows_production_secret_and_leaves_its_records_alone(cloud):
-    cloud.tasks = 1   # 生产忙不影响部署测试 app
-    dr.main(["old", "--app", "prod-x", "--comfyui-tag", "v8"])
-    assert (cloud.env["MODAL_BRIDGE_APP_NAME"], cloud.env["MODAL_BRIDGE_SECRET"], cloud.env["MODAL_BRIDGE_COMFYUI_TAG"]) == ("prod-x", "prod-secrets", "v8")
-    assert "record" not in cloud.calls
+@pytest.mark.parametrize("rec", [node_sync.Reconciled([], [], unchecked="超时"), node_sync.Reconciled([], ["X: 版本不同"])])
+def test_node_mismatch_stops_unless_local_state_is_chosen(st, rec):
+    st.rec = rec
+    with pytest.raises(SystemExit, match="--use-local-state"):
+        dr.main([st.old])
+    assert "deploy" not in st.calls
 
 
-def test_failed_deploy_is_reported_and_not_recorded(cloud):
-    cloud.rc = 1
-    with pytest.raises(SystemExit, match="boom"):
-        dr.main(["old"])
-    assert "record" not in cloud.calls
+@pytest.mark.parametrize("mod, name, exc", [
+    (node_sync, "reconcile_baked_with_cloud", node_sync.DeployBlocked),
+    (local_nodes, "volume_node_requirements", local_nodes.VolumeUnavailable),
+])
+def test_unreachable_cloud_stops_but_local_state_still_allows_rollback(st, monkeypatch, mod, name, exc):
+    def boom(*a, **k):
+        raise exc("云端读不到")
+    monkeypatch.setattr(mod, name, boom)
+    with pytest.raises(SystemExit, match="云端读不到"):
+        dr.main([st.old])
+    assert "deploy" not in st.calls and "write_reqs" not in st.calls
+    st.calls.clear()
+    dr.main([st.old, "--use-local-state"])
+    assert st.calls == ["list", "deploy", ("record", "local"), "history"]
 
 
-def test_blocked_node_sync_stops_the_deploy(cloud, monkeypatch):
-    def blocked(cfg):
-        raise node_sync.DeployBlocked("会删节点")
-    monkeypatch.setattr(node_sync, "reconcile_baked_with_cloud", blocked)
-    with pytest.raises(SystemExit, match="会删节点"):
-        dr.main(["old"])
-    assert "deploy" not in cloud.calls
+def test_check_never_deploys(st):
+    dr.main([st.old, "--check"])
+    assert st.calls == ["list", "reconcile", "volume_reqs", "write_reqs"]
+
+
+def test_test_app_borrows_production_secret_and_leaves_its_records_alone(st):
+    st.apps = [{"description": "prod", "state": "deployed", "tasks": 3}]   # 生产忙不影响部署测试 app
+    dr.main([st.old, "--app", "prod-x"])
+    assert (st.deployed.env["MODAL_BRIDGE_APP_NAME"], st.deployed.env["MODAL_BRIDGE_SECRET"]) == ("prod-x", "prod-secrets")
+    assert "list" not in st.calls and ("record", "cloud") not in st.calls
+
+
+def test_failed_deploy_is_not_recorded(st):
+    st.rc = 1
+    with pytest.raises(SystemExit, match="失败"):
+        dr.main([st.old])
+    assert st.calls[-1] == "deploy"
+
+
+@pytest.mark.parametrize("history", ["[]", "not json"])
+def test_history_hiccup_after_a_successful_deploy_is_not_a_failure(st, history, capsys):
+    st.history = history
+    dr.main([st.old])
+    assert "部署完成" in capsys.readouterr().out
+
+
+def test_uncommitted_changes_are_called_out(st, capsys):
+    dr.main([st.old])
+    assert "没提交的改动" not in capsys.readouterr().out
+    (st.root / "modal_app" / "modal_app.py").write_text("dirty", encoding="utf-8")
+    dr.main([st.old])
+    assert "没提交的改动" in capsys.readouterr().out and st.deployed.files["modal_app.py"] == "V = '0.1'\n"

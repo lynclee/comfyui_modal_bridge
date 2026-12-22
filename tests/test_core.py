@@ -4183,6 +4183,7 @@ def test_sage_patch_splits_heads_only_when_int32_would_overflow():
         assert len(run(1_000, layout, lk=368_640)) == 2 and len(run(368_640, layout, lk=1_000)) == 2
         assert run(160_000, layout, batch=3) == [28, 28]
         assert run(1_000_000, layout) == [14, 14, 14, 14]
+        assert run(600_000, layout) == [19, 19, 18], "除不尽时向上取整;向下取整会多出一批"
 
     # 没超就原样放行;超了又分不了 → 抛异常,一次 kernel 都不许进
     assert run(90_720, return_lse=True) == [56] and run(90_720, kv_heads=8) == [56]

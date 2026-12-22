@@ -13,9 +13,10 @@ def _no_network(*a, **k):
 
 
 _NEEDED = {
-    "requests": {"get": _no_network, "post": _no_network, "HTTPError": type("HTTPError", (OSError,), {})},
-    "websocket": {n: type(n, (Exception,), {}) for n in
-                  ("WebSocketException", "WebSocketTimeoutException", "WebSocketConnectionClosedException")},
+    "requests": {"get": _no_network, "post": _no_network, "put": _no_network, "HTTPError": type("HTTPError", (OSError,), {})},
+    "websocket": {"WebSocket": _no_network,
+                  **{n: type(n, (Exception,), {}) for n in
+                     ("WebSocketException", "WebSocketTimeoutException", "WebSocketConnectionClosedException")}},
 }
 
 
