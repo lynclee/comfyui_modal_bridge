@@ -4149,6 +4149,7 @@ def test_sage_patch_splits_heads_only_when_int32_would_overflow():
         length = -(-max(q.size(seq), k.size(seq)) // 128) * 128
         dim = 64 if q.size(3) <= 64 else 128
         calls.append((len(q.heads), q.size(0) * len(q.heads) * length * dim))
+        assert len(q.heads) != len(k.heads) or q.heads == k.heads, "Q 和 K / V 切到了不同的 head"
         assert k.shape == v.shape and k.heads == v.heads and (causal, scale, kwargs) == (False, 0.5, {"smooth_k": False})
         return q
 
