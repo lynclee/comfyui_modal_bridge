@@ -6,22 +6,24 @@
     RUN="uv run --no-project --with modal==1.5.4 --with python-socks --with aiohttp-socks --with aiohttp --with pyyaml python"
     $RUN scripts/deploy_ref.py HEAD --check                 # 只做检查,不部署
     $RUN scripts/deploy_ref.py HEAD                         # 部署到生产
-    $RUN scripts/deploy_ref.py 7724a1a                      # 回退生产到旧提交
+    $RUN scripts/deploy_ref.py 04df4b2                      # 回退生产到旧提交
     $RUN scripts/deploy_ref.py HEAD --app comfyui-bridge-x  # 部署测试 app(共用生产的 Volume 和密钥,用完自己 stop)
 
 只换代码,不增删节点:代码取自指定的提交,三份不进 git 的部署状态(节点清单、私有依赖、模型目录映射)取
-插件目录里现有的,并且要求前两份和生产现在的一样,不一样就停。脚本不改本机任何文件。要增删节点、更新私有
+插件目录里现有的。节点和私有依赖必须和生产现在的一样,Volume 上有的模型目录必须都在映射里,否则就停。脚本不改本机任何文件。要增删节点、更新私有
 依赖,从 ComfyUI 界面部署。所以它要在平时用来部署的那个插件目录里跑,生产也必须已经部署过。
 
 ComfyUI 版本依次取 --comfyui-tag、config 的 comfyui_tag_pin、comfyui_tag。
 紧急回退时的两个开关(平时别加;都仍会向 Modal 核对生产 app 是不是这一个):
     --force            生产有容器在跑也部署。在跑的任务可能被中断
     --use-local-state  不和生产比对,直接用本机现有的三份文件。/health 或 Volume 读不到时用
-空闲检查只看那一刻有没有容器,看不到排队的单:部署生产前先让下游会话停止交单,并确认排队的都跑完了。
+空闲检查只看那一刻有没有容器,看不到排队的单:部署生产前先让下游会话停止交单,并确认排队的都跑完了;
+从开始检查到金丝雀通过,也别从 ComfyUI 界面部署、上传节点。
 查 /health 会起一个容器,所以跑完 --check 要等约两分钟再部署,不然会被当成有任务在跑。
 部署后跑一单金丝雀看 /status 的 bridge_version。
 回退只换云端代码,本机插件还是新的:ComfyUI 界面里的 RunModal 会因为版本不同停下来提示重新部署,点了
 (或自动重部署)就会把本机的新代码又推上去。修好之前别从界面部署;走 API 交单不受影响。
+04df4b2 之前的提交没有 sage 超长序列保护:H3 长度超过 299,520 的单会让 ComfyUI 进程崩掉。
 """
 import argparse
 import ast
@@ -80,7 +82,7 @@ def _text(x):
 
 
 def read_state():
-    """三份部署状态 → (文件内容, 节点, 私有依赖)。整个部署只在开头读这一次,比对、上传、登记都用它。
+    """三份部署状态 → (文件内容, 节点, 私有依赖, 模型目录)。整个部署只在开头读这一次,比对、上传、登记都用它。
 
     modal_image 遇到缺失或读不懂的文件会当成空的 / 标准的,部署照样成功,云端却少东西,所以缺了、坏了都停。"""
     import node_sync
@@ -108,11 +110,15 @@ def read_state():
                 for t in (text, node_sync.render_extra_model_paths_yaml(types))]
         if code[0] != code[1] or not set(node_sync.STANDARD_MODEL_TYPES) <= set(types):
             raise ValueError("不是 node_sync 生成的样子,或少了标准目录")
+        bad = [t for t in types if not re.fullmatch(r"[\w.+-]+", t) or types.count(t) > 1
+               or t in (*node_sync._MODEL_TYPE_DENY, "base_path", "is_default")]
+        if bad:
+            raise ValueError(f"不该有的或重复的目录:{', '.join(bad)}")
     except (ValueError, SyntaxError) as e:
         sys.exit(f"modal_app/{f} 不能用({type(e).__name__}: {e}),先修好再部署")
     print(f"本机状态:节点 {len(nodes)} 个,私有依赖 {len(reqs)} 条,模型目录 {len(types)} 个"
           f"(自定义 {len(set(types) - set(node_sync.STANDARD_MODEL_TYPES))} 个)", flush=True)
-    return files, nodes, reqs
+    return files, nodes, reqs, types
 
 
 def read_config():
@@ -127,6 +133,8 @@ def read_config():
         sys.exit(f"没有插件 config:{path}。请在平时用来部署的那个插件目录里跑")
     if not re.fullmatch(r"[a-z0-9]+(-[a-z0-9]+)*", data.get("modal_app_name") or ""):
         sys.exit("插件 config 里没有正确的 modal_app_name")
+    if not _text(data.get("modal_volume_name")):   # 缺了会用默认名,而云端按名字挂载,没有就新建一个空的
+        sys.exit("插件 config 里没有 modal_volume_name")
     return {**config.DEFAULT_CONFIG, **data}
 
 
@@ -138,28 +146,35 @@ def modal_json(*args):
 
 
 def require_production(cfg):
-    """当前 Modal 账号下的生产 app 就是 config 里那一个 → 在跑的容器数。
+    """当前 Modal 账号下的生产 app 就是 config 里那一个 → {已部署的 app: [容器数]}。
 
     问的都是 Modal 控制面,不碰容器、不发 bridge key。确认不了一律停,--force 也不放行:连错账号时部署,
     会新建一个 app 或盖掉别的。"""
     import bridge_cli
     app = cfg["modal_app_name"]
     try:
-        tasks = [str(a["tasks"]) for a in modal_json("app", "list") if a.get("description") == app and a.get("state") == "deployed"]
+        running = {}
+        for a in modal_json("app", "list"):
+            if a.get("state") == "deployed":
+                running.setdefault(a["description"], []).append(str(a["tasks"]))
         endpoint = bridge_cli._lookup_deployed_endpoint(app)
     except Exception as e:
         sys.exit(f"确认不了生产 app 的状态:{type(e).__name__}: {e}")
+    tasks = running.get(app, [])
     if len(tasks) != 1 or not tasks[0].isdecimal():
         sys.exit(f"当前 Modal 账号下应该正好有一个已部署的 {app},查到的任务数是 {tasks}。确认一下 token 和 workspace")
     if not endpoint or endpoint != (cfg.get("modal_endpoint_base") or "").rstrip("/"):
         sys.exit("当前 Modal 账号下生产 app 的地址和插件 config 的 modal_endpoint_base 不一样,可能连错了账号或环境")
-    return int(tasks[0])
+    return running
 
 
-def require_same_as_production(cfg, nodes, reqs):
-    """节点和私有依赖必须和生产现在的一样,否则停。只比对,两边都不改。"""
+def require_same_as_production(cfg, nodes, reqs, types):
+    """节点和私有依赖必须和生产现在的一样,Volume 上的模型目录必须都有映射,否则停。只比对,两边都不改。"""
+    import modal
+
     import health_client
     import local_nodes
+    import modal_volume
 
     def stop(why):
         sys.exit(f"中止:{why}\n从 ComfyUI 界面部署一次可以把两边对齐;要以本机现有的清单为准,加 --use-local-state")
@@ -168,25 +183,37 @@ def require_same_as_production(cfg, nodes, reqs):
         return n["url"], n.get("commit") or ""
     try:
         info = health_client.fetch(cfg)
-        seen = info.get("app"), info.get("volume")
-        installed, cloud = set(info["custom_nodes"]), {n["name"]: source(n) for n in info["custom_nodes_manifest"]}
     except health_client.HealthUnavailable as e:
         stop(f"读不到生产的 /health:{e}")
-    except (KeyError, TypeError, AttributeError) as e:
-        stop(f"生产没有报全节点和来源({type(e).__name__}: {e})")
+    seen = info.get("app"), info.get("volume")
     if seen != (cfg["modal_app_name"], cfg["modal_volume_name"]):
         sys.exit(f"中止:/health 报的 app / Volume 是 {seen},和插件 config 不一致。先查清楚连到了哪里")
+    try:
+        installed, cloud = set(info["custom_nodes"]), {n["name"]: source(n) for n in info["custom_nodes_manifest"]}
+    except (KeyError, TypeError, AttributeError) as e:
+        stop(f"生产没有报全节点和来源({type(e).__name__}: {e})")
     local = {n["name"]: source(n) for n in nodes}
     diff = sorted(n for n in installed | set(cloud) | set(local) if n not in installed or cloud.get(n) != local.get(n) or n not in cloud)
     if diff:
         stop(f"这些节点本机清单和生产不一样:{', '.join(diff)}")
-    try:   # 上面核对过 Volume 名字才查:名字不对时 SDK 会顺手建一个空的
-        wanted = set(local_nodes.volume_node_requirements(cfg, reqs))
-    except local_nodes.VolumeUnavailable as e:
-        stop(f"读不到 Volume:{e}")
-    if wanted != set(reqs):
-        stop(f"私有依赖和 Volume 上的不一样:{', '.join(sorted(wanted ^ set(reqs)))}")
-    print("节点和私有依赖与生产一致", flush=True)
+    try:
+        # 先用不会新建的方式打开:local_nodes 用的 get_volume 遇到不存在的 Volume 会建一个空的
+        entries = modal.Volume.from_name(cfg["modal_volume_name"]).listdir("models")
+        packs = local_nodes.list_volume_local_nodes(cfg, max_age=0)
+        manifests = local_nodes.volume_local_node_requirements(cfg, packs, strict=True)
+    except Exception as e:
+        stop(f"读不到 Volume:{type(e).__name__}: {e}")
+    unmapped = {Path(e.path).name for e in entries if e.type == modal.volume.FileEntryType.DIRECTORY} - set(types)
+    if unmapped:
+        stop(f"Volume 上这些模型目录不在映射里,部署后云端就看不到它们的模型:{', '.join(sorted(unmapped))}")
+    if set(packs) - set(manifests):
+        stop(f"这些私有节点包没有可用的依赖清单,重新上传一次:{', '.join(sorted(set(packs) - set(manifests)))}")
+    # 三处都要一样,顺序也要一样(界面按顺序算指纹,顺序变了会触发自动重建)。登记的是上次真正部署出去的那份
+    wanted = list(dict.fromkeys(r for p in sorted(manifests) for r in manifests[p]))
+    for where, got in (("Volume 上的私有节点包", wanted), ("上次部署登记的", modal_volume.deployed_reqs(cfg))):
+        if got != reqs:
+            stop(f"私有依赖清单和{where}不一样(本机 {len(reqs)} 条,那边 {'没有记录' if got is None else f'{len(got)} 条'})")
+    print("节点、私有依赖、模型目录与生产一致", flush=True)
 
 
 def stage(sha, dest, files):
@@ -225,7 +252,7 @@ def main(argv=None):
     if modal.__version__ != MODAL_SDK:
         sys.exit(f"Modal SDK 是 {modal.__version__},要用 {MODAL_SDK}(命令见本文件开头)")
     sha, version = resolve(args.ref)
-    files, nodes, reqs = read_state()
+    files, nodes, reqs, types = read_state()
     cfg = read_config()
     prod = cfg["modal_app_name"]
     app = prod if args.app is None else args.app
@@ -245,17 +272,17 @@ def main(argv=None):
 
     modal_volume.apply_token(cfg)   # 下面查询和部署用同一个账号
     # 要在查 /health 之前数容器:那次请求自己就会起一个
-    tasks = require_production(cfg)
-    if app == prod and tasks and not args.force:
-        sys.exit(f"生产有 {tasks} 个容器在跑,等空闲再来。刚查过 /health 或跑过 --check 的话等约两分钟;"
+    tasks = require_production(cfg).get(app, ["0"])   # 测试 app 还没部署过就没有记录
+    if tasks != ["0"] and not args.force:
+        sys.exit(f"{app} 有 {'、'.join(tasks)} 个容器在跑,等空闲再来。刚查过 /health 或跑过 --check 的话等约两分钟;"
                  f"生产坏了要紧急回退就加 --force")
     if not args.use_local_state:
-        require_same_as_production(cfg, nodes, reqs)
+        require_same_as_production(cfg, nodes, reqs, types)
 
     env = node_sync.deploy_env({**cfg, "modal_app_name": app, "comfyui_tag": tag})
     env["MODAL_BRIDGE_VERSION"] = version
     env["MODAL_BRIDGE_SECRET"] = f"{prod}-secrets"   # 测试 app 也用生产的密钥
-    print({k: env.get(k) for k in ("MODAL_BRIDGE_APP_NAME", "MODAL_BRIDGE_COMFYUI_TAG", "MODAL_BRIDGE_VERSION",
+    print({k: env.get(k) for k in ("MODAL_BRIDGE_APP_NAME", "MODAL_BRIDGE_VOLUME", "MODAL_BRIDGE_COMFYUI_TAG", "MODAL_BRIDGE_VERSION",
                                    "MODAL_BRIDGE_DEFAULT_GPU", "MODAL_BRIDGE_SCALEDOWN", "MODAL_BRIDGE_SAGE_ATTENTION")}, flush=True)
     mark = f"{version}-{sha[:7]}-{uuid.uuid4().hex[:8]}"   # 每次都不同,才认得出线上是不是这一次的
     with tempfile.TemporaryDirectory(prefix="mb-deploy-") as td:

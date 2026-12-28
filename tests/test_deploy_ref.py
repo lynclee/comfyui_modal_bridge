@@ -1,6 +1,6 @@
 """scripts/deploy_ref.py:把指定提交部署到 Modal(回退也走它)。
 
-git、清单读取和比对都真跑(在临时仓库里),只替换出网的几处:modal 命令、Modal 控制面查地址、/health、Volume 列表。
+git、清单读取和比对都真跑(在临时仓库里),只替换出网的几处:modal 命令、Modal 控制面查地址、/health、Volume 和 Dict。
 """
 import importlib.util
 import json
@@ -19,7 +19,6 @@ sys.path.insert(0, str(ROOT))
 import bridge_cli  # noqa: E402
 import config  # noqa: E402
 import health_client  # noqa: E402
-import local_nodes  # noqa: E402
 import modal_volume  # noqa: E402
 import node_sync  # noqa: E402
 
@@ -79,7 +78,9 @@ def st(monkeypatch, tmp_path, template):
                               history=[{"version": "v1", "tag": "before"}],
                               apps=[{"description": "prod", "state": "deployed", "tasks": "0"}, {"description": "other", "state": "deployed", "tasks": "5"}],
                               health=[{"app": "prod", "volume": "vol", "custom_nodes": ["A"], "custom_nodes_manifest": [node("A")]}],
-                              volume={"mine": ["req"]})
+                              files={"models/unet_gguf/x.gguf": b"", "models/vae/x": b"", "models/readme.txt": b"",
+                                     "_local_nodes/mine.zip": b"", "_local_nodes/mine.requirements.json": b'["req"]'},
+                              meta={"deployed_local_node_reqs": ["req"]})
 
     def run(cmd, **kw):
         if cmd[0] != sys.executable:
@@ -105,8 +106,33 @@ def st(monkeypatch, tmp_path, template):
             return v
         return f
 
+    class Volume:
+        """files 是整个 Volume:{路径: 内容},Exception 表示读不到。local_nodes 的读取逻辑都真跑。"""
+        def __init__(self, create):
+            s.calls.append("volume+create" if create else "volume")
+
+        def reload(self):
+            pass
+
+        def listdir(self, path, recursive=False):
+            if isinstance(s.files, Exception):
+                raise s.files
+            below = {p[len(path) + 1:].split("/")[0]: "/" in p[len(path) + 1:] for p in s.files if p.startswith(path + "/")}
+            if not below:
+                raise FileNotFoundError(path)
+            return [types.SimpleNamespace(path=f"{path}/{n}", type="dir" if d else "file") for n, d in below.items()]
+
+        def read_file_into_fileobj(self, path, buf):
+            if path not in s.files:
+                raise FileNotFoundError(path)
+            buf.write(s.files[path])
+
+    fake_modal = types.SimpleNamespace(
+        __version__=dr.MODAL_SDK, volume=types.SimpleNamespace(FileEntryType=types.SimpleNamespace(DIRECTORY="dir")),
+        Volume=types.SimpleNamespace(from_name=lambda name, create_if_missing=False: Volume(create_if_missing)),
+        Dict=types.SimpleNamespace(from_name=lambda name, create_if_missing=False: s.meta))
     monkeypatch.setattr(sys, "path", list(sys.path))
-    monkeypatch.setitem(sys.modules, "modal", types.SimpleNamespace(__version__=dr.MODAL_SDK))
+    monkeypatch.setitem(sys.modules, "modal", fake_modal)
     monkeypatch.setenv("MODAL_TOKEN_ID", "ak-shell")
     monkeypatch.setenv("MODAL_TOKEN_SECRET", "as-shell")
     monkeypatch.setattr(dr, "ROOT", r)
@@ -115,8 +141,6 @@ def st(monkeypatch, tmp_path, template):
     monkeypatch.setattr(config, "_config_path", lambda: cfg_file)
     monkeypatch.setattr(bridge_cli, "_lookup_deployed_endpoint", cloud("endpoint", lambda: s.endpoint))
     monkeypatch.setattr(health_client, "fetch", cloud("health", lambda: s.health.pop(0)))   # 只给一份:多读一次就出错
-    monkeypatch.setattr(local_nodes, "list_volume_local_nodes", cloud("volume", lambda: s.volume if isinstance(s.volume, Exception) else sorted(s.volume)))
-    monkeypatch.setattr(local_nodes, "volume_local_node_requirements", lambda cfg, folders, strict=False: s.volume)
     monkeypatch.setattr(modal_volume, "record_deployed_reqs", lambda cfg, reqs: setattr(s, "recorded", list(reqs)))
     return s
 
@@ -144,7 +168,8 @@ def test_production_rollback_ships_old_code_with_current_state(st):
     before = snapshot(st)
     dr.main([st.old])
     # 数容器必须排在 /health(会自己起一个容器)之前;发 key 之前先向控制面核对地址
-    assert st.calls == ["list", "endpoint", "health", "volume", "deploy", "history"]
+    assert [c for c in st.calls if c != "volume+create"] == ["list", "endpoint", "health", "volume", "deploy", "history"]
+    assert st.calls.index("volume") < st.calls.index("volume+create"), "先确认 Volume 存在,再用会顺手新建的那个入口"
     assert st.deployed.files == {"modal_app.py": "V = '0.1'\n", **{f: b.decode() for f, b in before.items()}}
     env = st.deployed.env
     assert (env["MODAL_BRIDGE_APP_NAME"], env["MODAL_BRIDGE_SECRET"], env["MODAL_BRIDGE_VERSION"], env["MODAL_BRIDGE_COMFYUI_TAG"]) \
@@ -170,6 +195,7 @@ def test_unsuitable_commit_is_refused(st):
     (REQS, "LOCAL_NODE_REQS = None"), (REQS, "LOCAL_NODE_REQS = [1]"), (REQS, "LOCAL_NODE_REQS = [' ']"),
     (PATHS, "{}"), (PATHS, YAML + "    broken: ["), (PATHS, YAML.replace("    base_path", "    # base_path")),
     (PATHS, YAML.replace("models/vae/", "models/unet/")), (PATHS, node_sync.render_extra_model_paths_yaml(["vae"])),
+    *((PATHS, node_sync.render_extra_model_paths_yaml([*node_sync.STANDARD_MODEL_TYPES, t])) for t in ("base_path", "custom_nodes", "configs", "vae", "[broken")),
 ])
 def test_missing_or_broken_state_stops_before_touching_the_cloud(st, f, content):
     path = st.root / "modal_app" / f
@@ -180,13 +206,13 @@ def test_missing_or_broken_state_stops_before_touching_the_cloud(st, f, content)
 
 def test_only_the_snapshot_read_at_the_start_is_shipped(st, monkeypatch):
     """比对途中别的进程改了文件:发出去的仍是核对过的那一份。"""
-    before, real = snapshot(st), local_nodes.list_volume_local_nodes
+    before, real = snapshot(st), health_client.fetch
 
     def racing(*a, **k):
         for f in dr.STATE_FILES:
             (st.root / "modal_app" / f).write_text("changed", encoding="utf-8")
         return real(*a, **k)
-    monkeypatch.setattr(local_nodes, "list_volume_local_nodes", racing)
+    monkeypatch.setattr(health_client, "fetch", racing)
     dr.main([st.old])
     assert {f: st.deployed.files[f].encode() for f in dr.STATE_FILES} == before and st.recorded == ["req"]
 
@@ -197,6 +223,8 @@ def test_missing_or_corrupt_config_is_refused_and_not_created(st):
     for name in ("", "evil.test/x", "Prod"):
         st.cfg_file.write_text(json.dumps({**CFG, "modal_app_name": name}), encoding="utf-8")
         refused(st, "modal_app_name")
+    st.cfg_file.write_text(json.dumps({k: v for k, v in CFG.items() if k != "modal_volume_name"}), encoding="utf-8")
+    refused(st, "modal_volume_name", "--force", "--use-local-state")
     st.cfg_file.unlink()
     refused(st, "没有插件 config")
     assert st.calls == [] and not st.cfg_file.exists()
@@ -219,7 +247,7 @@ def test_comfyui_tag_prefers_cli_then_pin_and_never_falls_back_silently(st):
 def test_wrong_sdk_or_foreign_app_is_refused(st, monkeypatch):
     for name in ("", "other", "prod-", "prod-X", "prodx"):
         refused(st, "要以 prod- 开头", "--app", name)
-    monkeypatch.setitem(sys.modules, "modal", types.SimpleNamespace(__version__="0"))
+    monkeypatch.setattr(sys.modules["modal"], "__version__", "0")
     refused(st, "Modal SDK")
     assert st.calls == []
 
@@ -248,6 +276,11 @@ def test_busy_production_needs_force(st):
     assert st.deployed
 
 
+def test_reused_test_app_must_be_idle_too(st):
+    st.apps = [_app(tasks="3"), _app(description="prod-x", tasks="4")]
+    refused(st, "prod-x 有 4 个容器在跑", "--app", "prod-x")
+
+
 @pytest.mark.parametrize("health, why", [
     (health_client.HealthUnavailable("not_deployed", "404"), "404"),
     ({"custom_nodes_manifest": None}, "没有报全"), ({"custom_nodes_manifest": [None]}, "没有报全"), ({"custom_nodes": None}, "没有报全"),
@@ -264,15 +297,37 @@ def test_nodes_that_differ_from_production_stop_but_local_state_still_allows_rol
     assert st.calls[-4:] == ["list", "endpoint", "deploy", "history"] and st.recorded == ["req"]
 
 
-@pytest.mark.parametrize("volume, why", [
-    (local_nodes.VolumeUnavailable("超时"), "超时"), ({}, "不一样:req"), ({"mine": []}, "不一样:req"), ({"mine": ["req", "new"]}, "不一样:new"),
+MANIFEST = "_local_nodes/mine.requirements.json"
+
+
+@pytest.mark.parametrize("files, meta, why", [
+    (OSError("超时"), {}, "超时"),
+    ({MANIFEST: None}, {}, "没有可用的依赖清单.*mine"), ({MANIFEST: b"{oops"}, {}, "没有可用的依赖清单.*mine"), ({MANIFEST: b"[1]"}, {}, "没有可用的依赖清单.*mine"),
+    ({MANIFEST: b"[]"}, {}, "Volume 上的私有节点包不一样"), ({MANIFEST: b'["req", "new"]'}, {}, "Volume 上的私有节点包不一样"),
+    ({"_local_nodes/two.zip": b"", "_local_nodes/two.requirements.json": b'["b"]'}, {}, "Volume 上的私有节点包不一样"),
+    ({}, {"deployed_local_node_reqs": ["old"]}, "上次部署登记的不一样"), ({}, {"deployed_local_node_reqs": None}, "没有记录"),
+    ({"models/new_type/x": b""}, {}, "不在映射里.*new_type"),
 ])
-def test_private_requirements_that_differ_stop(st, volume, why):
-    st.volume = volume
+def test_volume_that_differs_from_the_local_lists_stops(st, files, meta, why):
+    """私有依赖要和 Volume、上次部署登记的都一样;清单缺了或坏了不能拿本机那份顶替。"""
+    st.meta.update(meta)
+    st.files = files if isinstance(files, Exception) else {k: v for k, v in {**st.files, **files}.items() if v is not None}
     refused(st, f"(?s){why}.*--use-local-state")
 
 
-@pytest.mark.parametrize("wrong", [{"app": "prod-x"}, {"volume": "v2"}])
+def test_requirement_order_matters_because_the_gui_fingerprint_does(st):
+    (st.root / "modal_app" / REQS).write_text('LOCAL_NODE_REQS = ["b", "a"]\n', encoding="utf-8")
+    st.files[MANIFEST], st.meta["deployed_local_node_reqs"] = b'["a", "b"]', ["b", "a"]
+    refused(st, "Volume 上的私有节点包不一样")
+
+
+def test_baseline_mapping_that_would_hide_models_stops(st):
+    """2026-12-22 手工回退那次:映射退回标准目录,云端看不到自定义目录里的模型。"""
+    (st.root / "modal_app" / PATHS).write_text(node_sync.render_extra_model_paths_yaml(node_sync.STANDARD_MODEL_TYPES), encoding="utf-8")
+    refused(st, "不在映射里.*unet_gguf")
+
+
+@pytest.mark.parametrize("wrong", [{"app": "prod-x"}, {"volume": "v2"}, {"volume": "v2", "custom_nodes_manifest": None}])
 def test_wrong_target_is_not_offered_the_local_state_way_out(st, wrong):
     st.health[0].update(wrong)
     with pytest.raises(SystemExit) as e:
