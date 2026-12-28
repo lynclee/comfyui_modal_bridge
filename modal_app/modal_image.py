@@ -416,7 +416,7 @@ cuda_image = (
     #         .so 里,改 Python 变量类型救不了。批数按上限算,每批大小均分
     #         (56 → 28 + 28,不是 55 + 1),临时显存通常更省。长度按 128 取整、
     #         head_dim 按 64 取整,因为 core.py 进 kernel 前会这样补齐。换一种分法,个别 head 的
-    #         K 均值舍入会不同,输出跟着有小差别(H100 实测 5 组里 2 组,固定用同一份均值就没有差别),
+    #         K 均值舍入会不同,输出跟着有小差别(H100 实测 5 组里 2 组;查过的两处固定用同一份均值就没有差别),
     #         别拿「逐位相同」当判据。分不了的(一个 head 就超、GQA、return_lse)抛 RuntimeError,
     #         ComfyUI 会接住并改用 pytorch attention:慢,但进程不会死;
     #      b) 量化 kernel 的 off_h / off_b 在定义处转 int64,与上游 attn_qk_int8_*.py 的写法一致。

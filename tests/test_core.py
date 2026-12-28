@@ -4142,14 +4142,14 @@ def test_sage_patch_splits_heads_only_when_int32_would_overflow():
         shape[dim] = len(heads)
         return T(tuple(shape), dim, heads)
 
-    calls = []
+    calls, kv_calls = [], []
 
     def kernel(q, k, v, layout, causal, scale, lse, kwargs):
         seq = 2 if layout == "HND" else 1
         length = -(-max(q.size(seq), k.size(seq)) // 128) * 128
         dim = 64 if q.size(3) <= 64 else 128
         calls.append((len(q.heads), q.size(0) * len(q.heads) * length * dim))
-        assert len(q.heads) != len(k.heads) or q.heads == k.heads, "Q 和 K / V 切到了不同的 head"
+        kv_calls.append((q.heads, k.heads, k.size(seq)))
         assert k.shape == v.shape and k.heads == v.heads and (causal, scale, kwargs) == (False, 0.5, {"smooth_k": False})
         return q
 
@@ -4160,6 +4160,7 @@ def test_sage_patch_splits_heads_only_when_int32_would_overflow():
 
     def run(lq, layout="HND", batch=1, heads=56, lk=None, dim=128, kv_heads=None, **kw):
         calls.clear()
+        kv_calls.clear()
 
         def make(length, n):
             shape = (batch, n, length, dim) if layout == "HND" else (batch, length, n, dim)
@@ -4169,6 +4170,8 @@ def test_sage_patch_splits_heads_only_when_int32_would_overflow():
         got = core.sageattn(q, kv, kv, tensor_layout=layout, sm_scale=0.5, smooth_k=False, **kw)
         assert got.shape == q.shape and got.heads == q.heads, "输出形状变了,或 head 丢了、重了、乱序了"
         assert max(size for _, size in calls) < 2 ** 31, calls
+        for q_heads, k_heads, k_len in kv_calls:
+            assert k_heads == (q_heads if kv.heads == q.heads else kv.heads) and k_len == (lk or lq), "K / V 没跟着 Q 切到同一批 head"
         return [n for n, _ in calls]
 
     for layout in ("HND", "NHD"):
